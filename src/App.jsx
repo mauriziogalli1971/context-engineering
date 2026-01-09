@@ -1,37 +1,67 @@
 import { useEffect, useRef, useState } from 'react';
-import { getOpenrouter, personas } from './js/openrouterService.js';
+import { client } from './js/openrouterService.js';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
+import { getTotalTokenCount, splitForSummary } from './js/utils.js';
+import initialMessages from './js/conversation.js';
 
 function App() {
-  const [data, setData] = useState(null);
+  const [prompt, setPrompt] = useState('');
+  const [summary, setSummary] = useState('');
+  const contextMessagesRef = useRef([]);
   const [messages, setMessages] = useState([]);
-  const inputRef = useRef(null);
   const [isFetching, setIsFetching] = useState(false);
+  const [collapsed, setCollapsed] = useState(true);
+  const inputRef = useRef(null);
+
+  const totalTokenCount = getTotalTokenCount(contextMessagesRef.current);
+  const maxTokens = client.calculateMaxTokens();
+  const modelTokens = client.getModelTokens();
 
   useEffect(() => {
-    if (!(data?.input && data?.persona)) return;
+    if (!prompt.length) return;
 
-    const { instructions } = personas.find(
-      (item) => item.value === data.persona
-    );
-
-    fetchMessages({
-      input: data.input,
-      instructions,
+    handleConversation().then((content) => {
+      setMessages((prev) => [
+        ...prev,
+        { role: 'user', content: prompt },
+        { role: 'assistant', content },
+      ]);
+      contextMessagesRef.current = [
+        ...contextMessagesRef.current,
+        { role: 'user', content: prompt },
+        { role: 'assistant', content },
+      ];
+      setPrompt('');
+      setIsFetching(false);
     });
 
-    async function fetchMessages(data) {
-      const client = await getOpenrouter(data);
-      let content = '';
+    async function handleConversation() {
       setIsFetching(true);
-      for await (const delta of client.getTextStream()) {
-        content += delta;
-      }
-      setMessages((prev) => [...prev, { role: 'assistant', content }]);
 
-      setIsFetching(false);
-      setData(null);
+      if (totalTokenCount > maxTokens) {
+        const { messagesToSummarize, messagesToKeep } = splitForSummary(
+          messages,
+          maxTokens
+        );
+
+        const summaryClient =
+          await client.callModelSummary(messagesToSummarize);
+        const summaryText = await summaryClient.getText();
+        setSummary(() => summaryText);
+        contextMessagesRef.current = [
+          { role: 'assistant', content: summaryText },
+          ...messagesToKeep,
+        ];
+      }
+
+      const promptMessage = { role: 'user', content: prompt };
+      const chatClient = await client.callModel([
+        ...contextMessagesRef.current,
+        promptMessage,
+      ]);
+
+      return await chatClient.getText();
     }
 
     let current = inputRef.current;
@@ -41,19 +71,65 @@ function App() {
         current.focus();
       }
     };
-  }, [messages, data]);
+  }, [prompt]);
+
+  return (
+    <div id="app">
+      <main id="chat-container">
+        <div id="messages-container">
+          {renderMessages()}
+          {isFetching && (
+            <div className="message assistant">
+              <div className="loading-indicator">
+                <div className="dot"></div>
+                <div className="dot"></div>
+                <div className="dot"></div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div id="counters">
+          <span id="total-tokens-counter">{totalTokenCount} total tokens</span>
+          <span className="separator">•</span>
+          <span id="context-tokens-counter">{modelTokens} context tokens</span>
+        </div>
+
+        {summary.length > 0 && <Summary summary={summary} />}
+      </main>
+
+      <footer>
+        <form id="chat-form" onSubmit={handleSubmit}>
+          <input
+            type="text"
+            id="message-prompt"
+            name="prompt"
+            placeholder="Type a message..."
+            disabled={isFetching}
+            autoComplete="off"
+            ref={inputRef}
+          />
+          <button
+            type="submit"
+            id="send-button"
+            aria-label="Send message"
+            disabled={isFetching}
+          >
+            ↑
+          </button>
+        </form>
+      </footer>
+    </div>
+  );
 
   async function handleSubmit(e) {
     e.preventDefault();
 
     const form = e.target;
-    const formData = new FormData(form);
+    const promptValue = form.prompt.value;
     setIsFetching(true);
-    setData(Object.fromEntries(formData));
-    setMessages([
-      ...messages,
-      { role: 'user', content: formData.get('input') },
-    ]);
+    setPrompt(promptValue);
+    // setMessages([...messages, { role: 'user', content: promptValue }]);
   }
 
   function renderMessages() {
@@ -72,6 +148,20 @@ function App() {
     });
   }
 
+  function Summary({ summary }) {
+    return (
+      <div id="summary-card">
+        <div id="summary-header" onClick={() => setCollapsed(!collapsed)}>
+          <span>Context Summary</span>
+          <span id="summary-toggle">▼</span>
+        </div>
+        <div id="summary-content" className={collapsed ? 'collapsed' : ''}>
+          <Markdown md={summary} />
+        </div>
+      </div>
+    );
+  }
+
   function Markdown({ md }) {
     const html = marked.parse(md ?? '');
     if (!html) return null;
@@ -80,53 +170,6 @@ function App() {
       <div className="markdown" dangerouslySetInnerHTML={{ __html: safe }} />
     );
   }
-
-  return (
-    <div id="app">
-      <main id="chat-container">
-        <div id="messages-container">
-          {renderMessages()}
-          {isFetching && (
-            <div className="message assistant">
-              <div className="loading-indicator">
-                <div className="dot"></div>
-                <div className="dot"></div>
-                <div className="dot"></div>
-              </div>
-            </div>
-          )}
-        </div>
-      </main>
-      <form id="chat-form" onSubmit={handleSubmit}>
-        <input
-          type="text"
-          id="message-input"
-          name="input"
-          placeholder="Type a message..."
-          disabled={isFetching}
-          autoComplete="off"
-          ref={inputRef}
-        />
-        <button
-          type="submit"
-          id="send-button"
-          aria-label="Send message"
-          disabled={isFetching}
-        >
-          ↑
-        </button>
-        <div className="selector-container">
-          <select name="persona" id="persona-selector">
-            {personas.map(({ value, label }) => (
-              <option key={value} value={value}>
-                {label}
-              </option>
-            ))}
-          </select>
-        </div>
-      </form>
-    </div>
-  );
 }
 
 export default App;
